@@ -1,5 +1,5 @@
 // Part of the server. Lines marked "as in the server" are copied unchanged; keep your change as close to them as you can.
-import { recordRevMiddleware, staleRefusal } from './recordRev.js';
+import { recordRevMiddleware, recordRevOf, staleRefusal, staleRecordRefusal } from './recordRev.js';
 import { createApp } from '../stubs/app.js';
 import { createHelpers } from '../stubs/helpers.js';
 
@@ -14,24 +14,32 @@ const { getDb, writeDb, getDbPath, createAuditLog, copyHistory, computeCustomerW
 // ---- as in the server ----
 app.use(recordRevMiddleware((req) => getDb(req).orders || [])); // every order reply carries recordRev
 
+// A reply's record with the recordRev of what is stored (`view` may add reply-only figures). It is never stored.
+// Orders get theirs from the middleware above.
+const withRev = (view, stored) => (stored && typeof stored === 'object' ? { ...view, recordRev: recordRevOf(stored) } : view);
+
 // ---- whole-record reads (shortened) ----
 const getCollection = (col) => (req, res) => {
     const db = getDb(req);
-    if (col === 'inventory') return res.json(withIncoming(db));
-    if (col === 'customers') return res.json((db[col] || []).map(c => computeCustomerWallet(c, db.orders || [])));
-    res.json(db[col] || []);
+    const stored = db[col] || [];
+    if (col === 'inventory') return res.json(withIncoming(db).map((view, i) => withRev(view, stored[i])));
+    if (col === 'customers') return res.json(stored.map(c => withRev(computeCustomerWallet(c, db.orders || []), c)));
+    if (col === 'suppliers') return res.json(stored.map(s => withRev(s, s)));
+    res.json(stored);
 };
 const getItemFromCollection = (col) => (req, res) => {
     const db = getDb(req);
     const item = (db[col] || []).find(it => it.id === req.params.id);
     if (!item) return res.status(404).json({ error: "Item not found" });
-    res.json(col === 'customers' ? computeCustomerWallet(item, db.orders || []) : item);
+    const view = col === 'customers' ? computeCustomerWallet(item, db.orders || []) : item;
+    res.json(col === 'orders' ? view : withRev(view, item));
 };
 const addToCollection = (col) => (req, res) => {
     const db = getDb(req);
+    delete req.body?.recordRev;
     const newItem = { id: `${col}_${(db[col] || []).length + 1}_${Date.now()}`, ...req.body, logs: [] };
     (db[col] ||= []).push(newItem);
-    if (writeDb(db, getDbPath(req))) res.status(201).json(newItem); else res.status(500).json({ error: 'Write failed' });
+    if (writeDb(db, getDbPath(req))) res.status(201).json(col === 'orders' ? newItem : withRev(newItem, newItem)); else res.status(500).json({ error: 'Write failed' });
 };
 
 // ---- update of one record (the server's many other checks are left out) ----
@@ -40,17 +48,19 @@ const updateInCollection = (col) => (req, res) => {
     if (!db[col]) db[col] = [];
     let index = db[col].findIndex(it => it.id === req.params.id);
     // as in the server:
-    let sentRev; if (col === 'orders') { sentRev = req.body?.recordRev; delete req.body?.recordRev; }
+    const sentRev = req.body?.recordRev; delete req.body?.recordRev;
     if (index === -1) return res.status(404).json({ error: "Item not found" });
     const user = req.headers['x-user'] || 'System';
     const oldItem = db[col][index];
     // as in the server (after the role and lock checks):
     if (col === 'orders') { const st = staleRefusal(oldItem, sentRev); if (st) return res.status(409).json(st); } // after the role / lock 403s
+    else { const st = staleRecordRefusal(oldItem, sentRev); if (st) return res.status(409).json(st); }
     let updated = { ...oldItem, ...req.body };
+    if (col !== 'orders') delete updated.recordRev;
     // as in the server:
     if (col === 'orders' || col === 'inventory' || CONTACTS.includes(col)) updated.logs = copyHistory(oldItem.logs);
     db[col][index] = updated;
-    if (writeDb(db, getDbPath(req))) res.json(updated); else res.status(500).json({ error: 'Write failed' });
+    if (writeDb(db, getDbPath(req))) res.json(col === 'orders' ? updated : withRev(updated, updated)); else res.status(500).json({ error: 'Write failed' });
 };
 
 // ---- opening lines of stock (the list and its two helpers as in the server, the reply shortened) ----
@@ -69,7 +79,7 @@ const obFind = (db, lineId) => {
 app.get('/api/v1/inventory/opening-balance', (req, res) => {
     const db = getDb(req);
     const lines = [];
-    (db.inventory || []).forEach(item => { if (item && Array.isArray(item.openingLots)) item.openingLots.forEach(l => { if (l) lines.push(obView(db, item, l)); }); });
+    (db.inventory || []).forEach(item => { if (item && Array.isArray(item.openingLots)) item.openingLots.forEach(l => { if (l) lines.push(withRev(obView(db, item, l), l)); }); });
     res.json({ lines });
 });
 // ---- change of one opening line, as in the server ----
@@ -80,6 +90,8 @@ app.put('/api/v1/inventory/opening-balance/:lineId', (req, res) => {
     if (!f) return obRefuse(res, 404, 'Refused: opening line not found; nothing was changed.', 'مرفوض: سطر الرصيد الافتتاحي غير موجود؛ لم يتغير شيء.');
     const { item, lot } = f;
     const b = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+    const stale = staleRecordRefusal(lot, b.recordRev); // of this line only, not of the rest of its stock item
+    if (stale) return res.status(409).json(stale);
     if (b.partNumber !== undefined && String(b.partNumber).trim().toLowerCase() !== String(lot.partNumber).trim().toLowerCase()) return obRefuse(res, 400, 'Refused: the part number of an opening line is not changed; remove the line and add the right part; nothing was changed.', 'مرفوض: لا يتغير رقم الصنف في سطر الرصيد الافتتاحي؛ احذف السطر وأضف الصنف الصحيح؛ لم يتغير شيء.');
     const why = obInUse(db, item);
     if (why) return obRefuse(res, 409, `Refused: the opening line of ${lot.partNumber} can no longer be changed: ${why}; nothing was changed.`, `مرفوض: لا يمكن تعديل سطر الرصيد الافتتاحي للصنف ${lot.partNumber} بعد استخدام مخزونه؛ لم يتغير شيء.`);
@@ -123,7 +135,7 @@ app.put('/api/v1/inventory/opening-balance/:lineId', (req, res) => {
     if (!Array.isArray(item.logs)) item.logs = [];
     item.logs.push(createAuditLog(`Inventory opening line of ${lot.partNumber} changed: ${Object.keys(old).filter(k => old[k] !== next[k]).map(k => `${k} ${old[k]} -> ${next[k]}`).join(', ') || 'no change'} (on hand ${before} -> ${after})`, 'OPENING_STOCK', user));
     if (!writeDb(db, getDbPath(req))) return res.status(503).json({ error: 'Refused: the database is read-only, nothing was saved', errorAr: 'مرفوض: قاعدة البيانات للقراءة فقط، لم يُحفظ شيء.' });
-    res.json({ ok: true, line: obView(db, item, lot), item });
+    res.json({ ok: true, line: withRev(obView(db, item, lot), lot), item: withRev(item, item) });
 });
 
 ['orders', 'customers', 'suppliers', 'inventory'].forEach(col => {
@@ -138,10 +150,11 @@ app.post('/api/v1/suppliers/:id/parts', (req, res) => {
     const db = getDb(req);
     const supplier = (db.suppliers || []).find(s => s.id === req.params.id);
     if (!supplier) return res.status(404).json({ error: "Supplier not found" });
+    delete req.body?.recordRev;
     supplier.priceList = supplier.priceList || [];
     supplier.priceList.push({ id: `part_${supplier.priceList.length + 1}`, ...req.body });
     (supplier.logs ||= []).push(createAuditLog('Part added to price list', undefined, req.headers['x-user'] || 'System'));
-    if (writeDb(db, getDbPath(req))) res.status(201).json(supplier); else res.status(500).json({ error: 'Write failed' });
+    if (writeDb(db, getDbPath(req))) res.status(201).json(withRev(supplier, supplier)); else res.status(500).json({ error: 'Write failed' });
 });
 
 // An administrator puts a saved copy of the data back.

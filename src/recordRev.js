@@ -4,6 +4,9 @@ import { createHash } from 'node:crypto';
 const STALE_ERROR = 'This order was changed by someone else after you opened it. Nothing was saved. Note your changes, open the order again and enter them.';
 const STALE_ERROR_AR = 'تم تعديل هذا الأمر بواسطة مستخدم آخر بعد أن فتحته. لم يتم حفظ أي شيء. دوّن تعديلاتك ثم افتح الأمر من جديد وأدخلها.';
 
+const RECORD_STALE_ERROR = 'This record was changed after you opened it. Nothing was saved. Note your changes, open the record again and enter them.';
+const RECORD_STALE_ERROR_AR = 'تم تغيير هذا السجل بعد أن فتحته. لم يتم حفظ أي شيء. دوّن تعديلاتك ثم افتح السجل من جديد وأدخلها.';
+
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 // The same content gives the same text whatever the order of the keys.
@@ -57,6 +60,12 @@ export function staleRefusal(storedRecord, sentRev) {
   if (sentRev === undefined || sentRev === null || sentRev === '') return null;
   if (sentRev === recordRevOf(storedRecord)) return null;
   return { code: 'STALE_COPY', error: STALE_ERROR, errorAr: STALE_ERROR_AR };
+}
+
+// The same check for a customer, supplier, stock item or opening line, with a text that fits them.
+export function staleRecordRefusal(storedRecord, sentRev) {
+  if (!staleRefusal(storedRecord, sentRev)) return null;
+  return { code: 'STALE_COPY', error: RECORD_STALE_ERROR, errorAr: RECORD_STALE_ERROR_AR };
 }
 
 export function stampRecordRev(payload, storedList) {
